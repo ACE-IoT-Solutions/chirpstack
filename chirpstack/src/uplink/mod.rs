@@ -25,6 +25,8 @@ use chirpstack_api::{common, gw, stream as stream_pb};
 use lrwn::region::CommonName;
 use lrwn::{EUI64, FType, ForwardUplinkReq, PhyPayload};
 
+#[cfg(feature = "postgres")]
+pub mod admission_receipt;
 mod data;
 mod data_fns;
 pub mod data_sns;

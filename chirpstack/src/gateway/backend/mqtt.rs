@@ -137,6 +137,7 @@ impl<'a> MqttBackend<'a> {
         if crate::config::get().network.durable_uplink.enabled {
             mqtt_opts.set_manual_acks(true);
             mqtt_opts.set_receive_maximum(Some(16));
+            mqtt_opts.set_outgoing_inflight_upper_limit(16);
             mqtt_opts.set_max_packet_size(Some(65536));
         }
         if !conf.username.is_empty() || !conf.password.is_empty() {
@@ -228,6 +229,7 @@ impl<'a> MqttBackend<'a> {
             let region_config_id = region_config_id.to_string();
             let v4_migrate = conf.v4_migrate;
             let client = b.client.clone();
+            let topic_prefix = conf.topic_prefix.clone();
 
             async move {
                 info!("Starting MQTT event loop");
@@ -258,6 +260,8 @@ impl<'a> MqttBackend<'a> {
                                             &region_config_id,
                                             region_common_name,
                                             p.clone(),
+                                            &client,
+                                            &topic_prefix,
                                         );
                                         let result = if durable {
                                             tokio::time::timeout_at(deadline, callback).await.ok()
@@ -415,12 +419,60 @@ impl GatewayBackend for MqttBackend<'_> {
     }
 }
 
-async fn message_callback(
+#[cfg(feature = "postgres")]
+fn queue_admission_receipt(
+    client: &AsyncClient,
+    request: &uplink::admission_receipt::Request,
+    receipt: &uplink::admission_receipt::Receipt,
+    expiry: u32,
+) {
+    let result = serde_json::to_vec(receipt)
+        .map_err(anyhow::Error::from)
+        .and_then(|payload| {
+            client
+                .try_publish_with_properties(
+                    request.response_topic.clone(),
+                    QoS::AtLeastOnce,
+                    false,
+                    payload,
+                    rumqttc::v5::mqttbytes::v5::PublishProperties {
+                        correlation_data: Some(request.delivery_id.as_bytes().to_vec().into()),
+                        message_expiry_interval: Some(expiry),
+                        content_type: Some("application/json".into()),
+                        payload_format_indicator: Some(1),
+                        ..Default::default()
+                    },
+                )
+                .map_err(anyhow::Error::from)
+        });
+    if result.is_err() {
+        RECEIPT_ENQUEUE_FAILURE.inc();
+        error!(
+            "Admission committed but receipt enqueue failed; sender must retain custody and retry"
+        );
+    }
+}
+#[cfg(feature = "postgres")]
+static RECEIPT_ENQUEUE_FAILURE: LazyLock<Counter> = LazyLock::new(|| {
+    let counter = Counter::default();
+    prometheus::register(
+        "durable_gateway_receipt_enqueue_failure_count",
+        "Committed admission receipt could not be queued; sender still owns retry",
+        counter.clone(),
+    );
+    counter
+});
+
+pub(super) async fn message_callback(
     v4_migrate: bool,
     region_config_id: &str,
     region_common_name: CommonName,
     p: Publish,
+    client: &AsyncClient,
+    topic_prefix: &str,
 ) -> Result<()> {
+    #[cfg(not(feature = "postgres"))]
+    let _ = (client, topic_prefix);
     let topic = String::from_utf8_lossy(&p.topic);
 
     let err = async {
@@ -470,6 +522,22 @@ async fn message_callback(
                 event.v4_migrate();
             }
 
+            #[cfg(feature = "postgres")]
+            let admission_request = if crate::config::get().network.durable_uplink.enabled {
+                Some(uplink::admission_receipt::Request::parse(
+                    &p,
+                    topic_prefix,
+                    &event
+                        .rx_info
+                        .as_ref()
+                        .context("Missing gateway")?
+                        .gateway_id,
+                    "up",
+                    crate::config::get().network.durable_uplink.recovery_window,
+                )?)
+            } else {
+                None
+            };
             if let Some(rx_info) = &mut event.rx_info {
                 set_gateway_json(&rx_info.gateway_id, json);
                 rx_info.ns_time = Some(Utc::now().into());
@@ -477,8 +545,27 @@ async fn message_callback(
 
             #[cfg(feature = "postgres")]
             if crate::config::get().network.durable_uplink.enabled {
-                uplink::durable::admit_wire(region_common_name, region_config_id, &event, json)
-                    .await?;
+                let request = admission_request
+                    .as_ref()
+                    .context("Missing admission request")?;
+                let receipt = Box::pin(uplink::durable::admit_receipted(
+                    region_common_name,
+                    region_config_id,
+                    &event,
+                    json,
+                    request,
+                ))
+                .await?;
+                queue_admission_receipt(
+                    client,
+                    request,
+                    &receipt,
+                    crate::config::get()
+                        .network
+                        .durable_uplink
+                        .recovery_window
+                        .as_secs() as u32,
+                );
                 return Ok(());
             }
             tokio::spawn(uplink::deduplicate_uplink(
@@ -528,7 +615,30 @@ async fn message_callback(
             set_gateway_json(&event.gateway_id, json);
             #[cfg(feature = "postgres")]
             if crate::config::get().network.durable_uplink.enabled {
-                uplink::durable::admit_ack(region_common_name, region_config_id, &event).await?;
+                let request = uplink::admission_receipt::Request::parse(
+                    &p,
+                    topic_prefix,
+                    &event.gateway_id,
+                    "ack",
+                    crate::config::get().network.durable_uplink.recovery_window,
+                )?;
+                let receipt = Box::pin(uplink::durable::admit_ack_receipted(
+                    region_common_name,
+                    region_config_id,
+                    &event,
+                    &request,
+                ))
+                .await?;
+                queue_admission_receipt(
+                    client,
+                    &request,
+                    &receipt,
+                    crate::config::get()
+                        .network
+                        .durable_uplink
+                        .recovery_window
+                        .as_secs() as u32,
+                );
                 return Ok(());
             }
             tokio::spawn(downlink::tx_ack::TxAck::handle(event));

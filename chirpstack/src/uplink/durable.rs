@@ -14,6 +14,7 @@ use sha2::{Digest, Sha256};
 use tracing::{error, warn};
 use uuid::Uuid;
 
+use super::admission_receipt;
 use crate::{config, integration, storage};
 use chirpstack_api::gw;
 use lrwn::region::CommonName;
@@ -75,7 +76,7 @@ pub fn validate_config() -> Result<()> {
         "Invalid durable intake row limit"
     );
     anyhow::ensure!(
-        (RESERVED_BYTES_PER_ITEM..=8 * 1024 * 1024 * 1024)
+        ((RESERVED_BYTES_PER_ITEM + admission_receipt::RESERVED_BYTES)..=8 * 1024 * 1024 * 1024)
             .contains(&c.network.durable_uplink.max_reserved_bytes),
         "Invalid durable reserved-byte bound"
     );
@@ -102,6 +103,10 @@ pub fn validate_config() -> Result<()> {
                 && !mqtt.client_id.is_empty()
                 && mqtt.session_expiry_interval == window,
             "Durable gateway delivery requires QoS 1, stable client identity and bounded persistent session"
+        );
+        anyhow::ensure!(
+            mqtt.event_topic.is_empty(),
+            "Receipt protocol requires canonical gateway event topics"
         );
         anyhow::ensure!(
             (1..=128).contains(&mqtt.channel_capacity),
@@ -192,7 +197,7 @@ struct Count {
 /// Returns only after synchronous PostgreSQL commit (as configured on the server).
 /// QoS 0 has no receipt/redelivery before this boundary; no RF zero-loss claim is made.
 pub async fn admit(common: CommonName, region: &str, event: &gw::UplinkFrame) -> Result<Uuid> {
-    admit_kind(common, region, event, "uplink", None).await
+    admit_kind(common, region, event, "uplink", None, None).await
 }
 
 pub async fn admit_wire(
@@ -201,7 +206,7 @@ pub async fn admit_wire(
     event: &gw::UplinkFrame,
     json: bool,
 ) -> Result<Uuid> {
-    admit_kind(common, region, event, "uplink", Some(json)).await
+    admit_kind(common, region, event, "uplink", Some(json), None).await
 }
 
 pub async fn admit_ack(common: CommonName, region: &str, ack: &gw::DownlinkTxAck) -> Result<Uuid> {
@@ -220,7 +225,63 @@ pub async fn admit_ack(common: CommonName, region: &str, ack: &gw::DownlinkTxAck
         }),
         ..Default::default()
     };
-    admit_kind(common, region, &event, "txack", None).await
+    admit_kind(common, region, &event, "txack", None, None).await
+}
+
+pub async fn admit_receipted(
+    common: CommonName,
+    region: &str,
+    event: &gw::UplinkFrame,
+    json: bool,
+    request: &admission_receipt::Request,
+) -> Result<admission_receipt::Receipt> {
+    let mut normalized = event.clone();
+    let rx = normalized.rx_info.as_mut().context("Missing reception")?;
+    rx.metadata.insert(
+        "ace_admission_delivery_id".into(),
+        request.delivery_id.to_string(),
+    );
+    rx.metadata.insert(
+        "ace_origin_created_ms".into(),
+        request.created_ms.to_string(),
+    );
+    rx.metadata.insert(
+        "ace_origin_deadline_ms".into(),
+        request.deadline_ms.to_string(),
+    );
+    let id = admit_kind(
+        common,
+        region,
+        &normalized,
+        "uplink",
+        Some(json),
+        Some(request),
+    )
+    .await?;
+    request.receipt(id)
+}
+pub async fn admit_ack_receipted(
+    common: CommonName,
+    region: &str,
+    ack: &gw::DownlinkTxAck,
+    request: &admission_receipt::Request,
+) -> Result<admission_receipt::Receipt> {
+    anyhow::ensure!(
+        !ack.items.is_empty() && ack.items.len() <= 32,
+        "Invalid TX ACK item count"
+    );
+    let event = gw::UplinkFrame {
+        phy_payload: ack.encode_to_vec(),
+        tx_info: Some(Default::default()),
+        rx_info: Some(gw::UplinkRxInfo {
+            gateway_id: ack.gateway_id.clone(),
+            uplink_id: ack.downlink_id,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let id = admit_kind(common, region, &event, "txack", None, Some(request)).await?;
+    request.receipt(id)
 }
 
 #[derive(QueryableByName)]
@@ -283,6 +344,7 @@ async fn admit_kind(
     event: &gw::UplinkFrame,
     kind: &str,
     wire_json: Option<bool>,
+    request: Option<&admission_receipt::Request>,
 ) -> Result<Uuid> {
     anyhow::ensure!(
         !region.is_empty() && region.len() <= 128,
@@ -299,6 +361,28 @@ async fn admit_kind(
         ..Default::default()
     };
     merge(&mut frame, event)?;
+    let reception = if kind == "uplink" {
+        event
+            .rx_info
+            .as_ref()
+            .context("Missing reception")?
+            .encode_to_vec()
+    } else {
+        event.phy_payload.clone()
+    };
+    if let Some(request) = request {
+        anyhow::ensure!(
+            request.gateway_id
+                == event
+                    .rx_info
+                    .as_ref()
+                    .context("Missing gateway")?
+                    .gateway_id
+                && request.event == if kind == "uplink" { "up" } else { "ack" },
+            "Receipt event scope mismatch"
+        );
+    }
+
     let key = fingerprint(&format!("{kind}:{region}"), event);
     let mut owner_ids = owners(kind, event).await?;
     owner_ids.sort();
@@ -312,6 +396,12 @@ async fn admit_kind(
     conn.transaction::<Uuid, anyhow::Error, _>(async |conn| {
         // Serializes admission capacity and group creation, not processing/dispatch.
         sql_query("SELECT pg_advisory_xact_lock($1)").bind::<BigInt,_>(ADMISSION_LOCK).execute(conn).await?;
+        if let Some(request)=request {
+            admission_receipt::prune(conn).await?;
+            if let Some(id)=admission_receipt::existing(conn,region,request).await? { return Ok(id); }
+            anyhow::ensure!(reception.len()<=admission_receipt::MAX_RECEPTION_BYTES,"Receipt reception facts exceed bound");
+            admission_receipt::validate_new(conn,request,c.network.durable_uplink.recovery_window).await?;
+        }
         if let Some(json)=wire_json {
             let id=lrwn::EUI64::from_str(&event.rx_info.as_ref().context("Missing gateway identity")?.gateway_id)?.to_vec();
             sql_query("INSERT INTO durable_gateway_wire(gateway_id,json) VALUES($1,$2) ON CONFLICT(gateway_id) DO UPDATE SET json=excluded.json")
@@ -325,16 +415,18 @@ async fn admit_kind(
                 merge(&mut saved, event)?;
                 sql_query("UPDATE durable_uplink SET frame=$2 WHERE id=$1").bind::<SqlUuid,_>(row.id).bind::<Binary,_>(saved.encode_to_vec()).execute(conn).await?;
             }
+            if let Some(request)=request { admission_receipt::insert(conn,region,request,row.id,&reception,c.network.durable_uplink.recovery_window).await?; }
             return Ok(row.id);
         }
         let count = sql_query("SELECT count(*) AS count FROM durable_uplink").get_result::<Count>(conn).await?.count;
-        anyhow::ensure!(count < limit && (count as u64 + 1).checked_mul(RESERVED_BYTES_PER_ITEM).is_some_and(|v|v<=byte_limit), "Durable intake capacity reached; no pending work evicted");
+        anyhow::ensure!(count < limit && (count as u64 + 1).checked_mul(RESERVED_BYTES_PER_ITEM).is_some_and(|v|v<=byte_limit.saturating_sub(admission_receipt::RESERVED_BYTES)), "Durable intake capacity reached; no pending work evicted");
         let id = Uuid::new_v4();
         sql_query("INSERT INTO durable_uplink(id,group_key,region,common_name,collect_until,group_until,available_at,frame,kind) VALUES($1,$2,$3,$4,clock_timestamp()+$5*interval '1 second',clock_timestamp()+$6*interval '1 second',clock_timestamp()+$5*interval '1 second',$7,$8)")
             .bind::<SqlUuid,_>(id).bind::<Binary,_>(&key).bind::<Text,_>(region).bind::<Text,_>(common.to_string()).bind::<diesel::sql_types::Double,_>(delay).bind::<diesel::sql_types::Double,_>(window).bind::<Binary,_>(frame.encode_to_vec()).bind::<Text,_>(kind).execute(conn).await?;
         for owner in &owner_ids {
             sql_query("INSERT INTO durable_uplink_owner(intake_id,owner) VALUES($1,$2)").bind::<SqlUuid,_>(id).bind::<Binary,_>(owner).execute(conn).await?;
         }
+        if let Some(request)=request { admission_receipt::insert(conn,region,request,id,&reception,c.network.durable_uplink.recovery_window).await?; }
         Ok(id)
     }).await
 }
@@ -586,6 +678,7 @@ async fn prune() -> Result<()> {
     let mut c = get_async_db_conn().await?;
     c.transaction::<(), anyhow::Error, _>(async |c| {
         sql_query("SELECT pg_advisory_xact_lock($1)").bind::<BigInt,_>(ADMISSION_LOCK).execute(c).await?;
+        admission_receipt::prune(c).await?;
         sql_query("DELETE FROM durable_uplink_outbox o USING durable_uplink i WHERE i.id=o.intake_id AND i.state='complete' AND i.group_until<clock_timestamp() AND NOT EXISTS(SELECT 1 FROM durable_uplink_outbox pending WHERE pending.intake_id=i.id AND pending.state<>'sent')").execute(c).await?;
         sql_query("DELETE FROM durable_uplink i WHERE i.state='complete' AND i.group_until<clock_timestamp() AND NOT EXISTS(SELECT 1 FROM durable_uplink_outbox o WHERE o.intake_id=i.id) AND NOT EXISTS(SELECT 1 FROM durable_downlink_frame f WHERE f.intake_id=i.id)").execute(c).await?;
         Ok(())
@@ -690,6 +783,24 @@ async fn observe() -> Result<()> {
                 .set(row.map_or(0, |r| r.age));
         }
     }
+    let receipt_rows=sql_query("SELECT 'retained'::text AS state,count(*)::bigint AS count,coalesce(sum(pg_column_size(r)),0)::bigint AS bytes,greatest(0,coalesce(extract(epoch from clock_timestamp()-min(created_at)),0))::bigint AS age FROM durable_uplink_receipt r")
+        .get_result::<QueueObservation>(&mut get_async_db_conn().await?).await?;
+    let labels = QueueLabels {
+        queue: "receipts".into(),
+        state: "retained".into(),
+    };
+    QUEUE_METRICS
+        .items
+        .get_or_create(&labels)
+        .set(receipt_rows.count);
+    QUEUE_METRICS
+        .bytes
+        .get_or_create(&labels)
+        .set(receipt_rows.bytes);
+    QUEUE_METRICS
+        .age
+        .get_or_create(&labels)
+        .set(receipt_rows.age);
     let now = sql_query("SELECT extract(epoch from clock_timestamp())::bigint AS count")
         .get_result::<Count>(&mut get_async_db_conn().await?)
         .await?;

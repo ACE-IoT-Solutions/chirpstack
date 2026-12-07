@@ -92,3 +92,6 @@ pub async fn send_configuration(
 
     Ok(())
 }
+
+#[cfg(all(test, feature = "postgres"))]
+mod admission_receipt_test;

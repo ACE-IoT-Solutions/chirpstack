@@ -75,6 +75,10 @@ async fn sql_contract() -> Result<()> {
         "../../migrations_postgres/2026-12-07-000000_durable_uplink/up.sql"
     ))
     .await;
+    execute(include_str!(
+        "../../migrations_postgres/2026-12-07-000001_durable_admission_receipts/up.sql"
+    ))
+    .await;
     execute("CREATE TABLE marker(id integer primary key, counter integer not null);INSERT INTO marker VALUES(1,0)").await;
 
     // Collection waits outside a transaction, groups receivers, and never uses
@@ -618,7 +622,38 @@ async fn native_handler_transaction() -> Result<()> {
     let mut conf = (*old_conf).clone();
     conf.network.durable_uplink.enabled = true;
     config::set(conf);
-    let id = admit_wire(CommonName::EU868, "eu868", &event, false).await?;
+    let mut wire = rumqttc::v5::mqttbytes::v5::Publish::new(
+        format!("eu868/gateway/{}/event/up", gateway.gateway_id),
+        rumqttc::v5::mqttbytes::QoS::AtLeastOnce,
+        event.encode_to_vec(),
+        None,
+    );
+    let deadline = super::super::admission_receipt::tests::now().await + 4500;
+    wire.properties = Some(rumqttc::v5::mqttbytes::v5::PublishProperties {
+        message_expiry_interval: Some(5),
+        response_topic: Some(format!(
+            "eu868/gateway/{}/command/admitted",
+            gateway.gateway_id
+        )),
+        correlation_data: Some(Uuid::new_v4().as_bytes().to_vec().into()),
+        user_properties: vec![
+            ("ace-origin-deadline-ms".into(), deadline.to_string()),
+            (
+                "ace-origin-created-ms".into(),
+                (deadline - 5000).to_string(),
+            ),
+        ],
+        ..Default::default()
+    });
+    let request = super::super::admission_receipt::Request::parse(
+        &wire,
+        "eu868",
+        &gateway.gateway_id.to_string(),
+        "up",
+        Duration::from_secs(5),
+    )?;
+    let admission = admit_receipted(CommonName::EU868, "eu868", &event, false, &request).await?;
+    let id = Uuid::parse_str(&admission.intake_id)?;
     sql_query("UPDATE durable_uplink SET collect_until=clock_timestamp()-interval '1 second',available_at=clock_timestamp()-interval '1 second' WHERE id=$1").bind::<SqlUuid,_>(id).execute(&mut get_async_db_conn().await?).await?;
     let row = claim().await?.unwrap();
     assert_eq!(row.id, id);
@@ -663,6 +698,10 @@ async fn native_handler_transaction() -> Result<()> {
     assert_eq!(payload.f_cnt, 10);
     assert_eq!(payload.data, vec![215, 241, 112, 52]);
     assert_eq!(payload.rx_info.len(), 1);
+    assert_eq!(
+        payload.rx_info[0].metadata.get("ace_origin_created_ms"),
+        Some(&request.created_ms.to_string())
+    );
     assert!(dispatch().await?);
     assert!(integration::mock::get_uplink_event().await.is_some());
     assert!(
@@ -672,6 +711,10 @@ async fn native_handler_transaction() -> Result<()> {
     assert!(integration::mock::get_uplink_event().await.is_none());
     assert_eq!(device::get(&dev.dev_eui).await?.f_cnt_up, 11);
     config::set((*old_conf).clone());
+    sql_query("DELETE FROM durable_uplink_receipt WHERE intake_id=$1")
+        .bind::<SqlUuid, _>(id)
+        .execute(&mut get_async_db_conn().await?)
+        .await?;
     sql_query("DELETE FROM durable_uplink_outbox WHERE intake_id=$1")
         .bind::<SqlUuid, _>(id)
         .execute(&mut get_async_db_conn().await?)
