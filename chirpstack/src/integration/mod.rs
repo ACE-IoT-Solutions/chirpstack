@@ -190,6 +190,11 @@ pub async fn uplink_event(
     vars: &HashMap<String, String>,
     pl: &integration::UplinkEvent,
 ) {
+    #[cfg(feature = "postgres")]
+    if crate::uplink::durable::in_work() {
+        crate::uplink::durable::enqueue_event("uplink", application_id, vars, pl).await;
+        return;
+    }
     tokio::spawn({
         let vars = vars.clone();
         let pl = pl.clone();
@@ -232,6 +237,11 @@ pub async fn join_event(
     vars: &HashMap<String, String>,
     pl: &integration::JoinEvent,
 ) {
+    #[cfg(feature = "postgres")]
+    if crate::uplink::durable::in_work() {
+        crate::uplink::durable::enqueue_event("join", application_id, vars, pl).await;
+        return;
+    }
     tokio::spawn({
         let vars = vars.clone();
         let pl = pl.clone();
@@ -274,6 +284,11 @@ pub async fn ack_event(
     vars: &HashMap<String, String>,
     pl: &integration::AckEvent,
 ) {
+    #[cfg(feature = "postgres")]
+    if crate::uplink::durable::in_work() {
+        crate::uplink::durable::enqueue_event("ack", application_id, vars, pl).await;
+        return;
+    }
     tokio::spawn({
         let vars = vars.clone();
         let pl = pl.clone();
@@ -316,6 +331,11 @@ pub async fn txack_event(
     vars: &HashMap<String, String>,
     pl: &integration::TxAckEvent,
 ) {
+    #[cfg(feature = "postgres")]
+    if crate::uplink::durable::in_work() {
+        crate::uplink::durable::enqueue_event("txack", application_id, vars, pl).await;
+        return;
+    }
     tokio::spawn({
         let vars = vars.clone();
         let pl = pl.clone();
@@ -358,6 +378,11 @@ pub async fn log_event(
     vars: &HashMap<String, String>,
     pl: &integration::LogEvent,
 ) {
+    #[cfg(feature = "postgres")]
+    if crate::uplink::durable::in_work() {
+        crate::uplink::durable::enqueue_event("log", application_id, vars, pl).await;
+        return;
+    }
     tokio::spawn({
         let vars = vars.clone();
         let pl = pl.clone();
@@ -400,6 +425,11 @@ pub async fn status_event(
     vars: &HashMap<String, String>,
     pl: &integration::StatusEvent,
 ) {
+    #[cfg(feature = "postgres")]
+    if crate::uplink::durable::in_work() {
+        crate::uplink::durable::enqueue_event("status", application_id, vars, pl).await;
+        return;
+    }
     tokio::spawn({
         let vars = vars.clone();
         let pl = pl.clone();
@@ -442,6 +472,11 @@ pub async fn location_event(
     vars: &HashMap<String, String>,
     pl: &integration::LocationEvent,
 ) {
+    #[cfg(feature = "postgres")]
+    if crate::uplink::durable::in_work() {
+        crate::uplink::durable::enqueue_event("location", application_id, vars, pl).await;
+        return;
+    }
     tokio::spawn({
         let vars = vars.clone();
         let pl = pl.clone();
@@ -540,5 +575,74 @@ async fn handle_down_command(application_id: String, pl: integration::DownlinkCo
 
     if err.is_some() {
         warn!(dev_eui = %pl.dev_eui, error = %err.as_ref().unwrap().full(), "Handling downlink command error");
+    }
+}
+
+#[cfg(feature = "postgres")]
+pub(crate) async fn dispatch_durable_event(
+    kind: &str,
+    application_id: Uuid,
+    vars: &HashMap<String, String>,
+    payload: &[u8],
+) -> Result<()> {
+    use prost::Message;
+    match kind {
+        "uplink" => {
+            _uplink_event(
+                application_id,
+                vars,
+                &integration::UplinkEvent::decode(payload)?,
+            )
+            .await
+        }
+        "join" => {
+            _join_event(
+                application_id,
+                vars,
+                &integration::JoinEvent::decode(payload)?,
+            )
+            .await
+        }
+        "ack" => {
+            _ack_event(
+                application_id,
+                vars,
+                &integration::AckEvent::decode(payload)?,
+            )
+            .await
+        }
+        "txack" => {
+            _txack_event(
+                application_id,
+                vars,
+                &integration::TxAckEvent::decode(payload)?,
+            )
+            .await
+        }
+        "log" => {
+            _log_event(
+                application_id,
+                vars,
+                &integration::LogEvent::decode(payload)?,
+            )
+            .await
+        }
+        "status" => {
+            _status_event(
+                application_id,
+                vars,
+                &integration::StatusEvent::decode(payload)?,
+            )
+            .await
+        }
+        "location" => {
+            _location_event(
+                application_id,
+                vars,
+                &integration::LocationEvent::decode(payload)?,
+            )
+            .await
+        }
+        _ => Err(anyhow!("Unknown durable integration event")),
     }
 }

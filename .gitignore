@@ -30,3 +30,5 @@
 
 # Exclude from gitignore
 !/.github
+# CocoIndex Code (ccc)
+/.cocoindex_code/

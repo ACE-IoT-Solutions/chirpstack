@@ -28,6 +28,8 @@ use lrwn::{EUI64, FType, ForwardUplinkReq, PhyPayload};
 mod data;
 mod data_fns;
 pub mod data_sns;
+#[cfg(feature = "postgres")]
+pub mod durable;
 pub mod error;
 pub mod helpers;
 pub mod join;
@@ -342,8 +344,20 @@ pub async fn handle_uplink(
         .context("Log uplink for gateways")?;
 
     match uplink.phy_payload.mhdr.f_type {
-        FType::JoinRequest => join::JoinRequest::handle(uplink).await,
-        FType::UnconfirmedDataUp | FType::ConfirmedDataUp => data::Data::handle(uplink).await,
+        FType::JoinRequest => {
+            #[cfg(feature = "postgres")]
+            if durable::in_work() {
+                return Box::pin(join::JoinRequest::_handle(uplink)).await;
+            }
+            join::JoinRequest::handle(uplink).await
+        }
+        FType::UnconfirmedDataUp | FType::ConfirmedDataUp => {
+            #[cfg(feature = "postgres")]
+            if durable::in_work() {
+                return Box::pin(data::Data::_handle(uplink)).await;
+            }
+            data::Data::handle(uplink).await
+        }
         _ => {
             return Err(anyhow!(
                 "Unexpected f_type: {}",

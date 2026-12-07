@@ -18,7 +18,63 @@ use crate::config;
 use crate::helpers::tls::get_root_certs;
 
 pub type AsyncPgPool = DeadpoolPool<AsyncPgConnection>;
-pub type AsyncPgPoolConnection = DeadpoolObject<AsyncPgConnection>;
+type PooledConnection = DeadpoolObject<AsyncPgConnection>;
+
+// All storage calls made by one durable worker use the same SQL transaction.
+// Tokio task-local scope is deliberately not inherited by spawned tasks.
+tokio::task_local! {
+    static WORK_CONNECTION: std::sync::Arc<tokio::sync::Mutex<PooledConnection>>;
+}
+
+pub enum AsyncPgPoolConnection {
+    Pool(PooledConnection),
+    Work(tokio::sync::OwnedMutexGuard<PooledConnection>),
+}
+
+impl std::ops::Deref for AsyncPgPoolConnection {
+    type Target = AsyncPgConnection;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Pool(c) => c,
+            Self::Work(c) => c,
+        }
+    }
+}
+impl std::ops::DerefMut for AsyncPgPoolConnection {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Pool(c) => c,
+            Self::Work(c) => c,
+        }
+    }
+}
+
+pub async fn work_transaction<T>(work: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+    use diesel_async::{AsyncConnection, SimpleAsyncConnection, TransactionManager};
+    type Manager = <AsyncPgConnection as AsyncConnection>::TransactionManager;
+    anyhow::ensure!(
+        WORK_CONNECTION.try_with(|_| ()).is_err(),
+        "Nested work transaction"
+    );
+    let mut c = get_async_db_pool()?.get().await?;
+    Manager::begin_transaction(&mut *c).await?;
+    c.batch_execute("SET LOCAL statement_timeout='5s'; SET LOCAL idle_in_transaction_session_timeout='6s'; SET LOCAL transaction_timeout='25s'").await?;
+    let c = std::sync::Arc::new(tokio::sync::Mutex::new(c));
+    let result = WORK_CONNECTION.scope(c.clone(), work).await;
+    let mut guard = c.lock().await;
+    match result {
+        Ok(value) => {
+            Manager::commit_transaction(&mut **guard).await?;
+            Ok(value)
+        }
+        Err(error) => {
+            Manager::rollback_transaction(&mut **guard).await?;
+            Err(error)
+        }
+    }
+    // On cancellation, Diesel's open-transaction state makes the pool discard
+    // this connection instead of returning an uncommitted transaction to users.
+}
 
 static ASYNC_PG_POOL: LazyLock<RwLock<Option<AsyncPgPool>>> = LazyLock::new(|| RwLock::new(None));
 static STORAGE_PG_CONN_GET: LazyLock<Histogram> = LazyLock::new(|| {
@@ -103,6 +159,9 @@ fn get_async_db_pool() -> Result<AsyncPgPool> {
 }
 
 pub async fn get_async_db_conn() -> Result<AsyncPgPoolConnection> {
+    if let Ok(c) = WORK_CONNECTION.try_with(Clone::clone) {
+        return Ok(AsyncPgPoolConnection::Work(c.lock_owned().await));
+    }
     let pool = get_async_db_pool()?;
 
     let start = Instant::now();
@@ -110,7 +169,7 @@ pub async fn get_async_db_conn() -> Result<AsyncPgPoolConnection> {
 
     STORAGE_PG_CONN_GET.observe(start.elapsed().as_secs_f64());
 
-    Ok(res)
+    Ok(AsyncPgPoolConnection::Pool(res))
 }
 
 fn set_async_db_pool(p: AsyncPgPool) {

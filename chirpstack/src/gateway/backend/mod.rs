@@ -59,6 +59,10 @@ pub async fn send_downlink(
     region_config_id: &str,
     df: &chirpstack_api::gw::DownlinkFrame,
 ) -> Result<()> {
+    #[cfg(feature = "postgres")]
+    if crate::uplink::durable::in_work() {
+        return crate::uplink::durable::enqueue_downlink(region_config_id, df).await;
+    }
     let b_r = BACKENDS.read().await;
     let b = b_r.get(region_config_id).ok_or_else(|| {
         anyhow!(

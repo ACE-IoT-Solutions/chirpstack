@@ -8,6 +8,10 @@ use super::{error::Error, get_async_redis_conn, redis_key};
 use chirpstack_api::internal;
 
 pub async fn save(df: &internal::DownlinkFrame) -> Result<()> {
+    #[cfg(feature = "postgres")]
+    if crate::config::get().network.durable_uplink.enabled {
+        return crate::uplink::durable::save_downlink_frame(df).await;
+    }
     let b = df.encode_to_vec();
     let key = redis_key(format!("frame:{}", df.downlink_id));
 
@@ -23,6 +27,12 @@ pub async fn save(df: &internal::DownlinkFrame) -> Result<()> {
 }
 
 pub async fn get_and_del(id: u32) -> Result<internal::DownlinkFrame, Error> {
+    #[cfg(feature = "postgres")]
+    if crate::config::get().network.durable_uplink.enabled {
+        return crate::uplink::durable::take_downlink_frame(id)
+            .await
+            .map_err(Error::Anyhow);
+    }
     let key = redis_key(format!("frame:{}", id));
     let (v, _): (Vec<u8>, u8) = redis::pipe()
         .cmd("GET")

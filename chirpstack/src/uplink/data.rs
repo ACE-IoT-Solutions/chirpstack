@@ -55,7 +55,9 @@ impl Data {
     pub async fn handle(ufs: UplinkFrameSet) {
         let span = span!(Level::INFO, "data_up", dev_eui = tracing::field::Empty);
 
-        if let Err(e) = Data::_handle(ufs).instrument(span).await {
+        if let Err(e) = Box::pin(Data::_handle(ufs)).instrument(span).await {
+            #[cfg(feature = "postgres")]
+            super::durable::record_failure();
             match e.downcast_ref::<Error>() {
                 Some(Error::Abort) => {
                     // nothing to do
@@ -70,7 +72,12 @@ impl Data {
     pub async fn handle_relayed(relay_ctx: RelayContext, ufs: UplinkFrameSet) {
         let span = span!(Level::INFO, "data_up_relayed");
 
-        if let Err(e) = Data::_handle_relayed(relay_ctx, ufs).instrument(span).await {
+        if let Err(e) = Box::pin(Data::_handle_relayed(relay_ctx, ufs))
+            .instrument(span)
+            .await
+        {
+            #[cfg(feature = "postgres")]
+            super::durable::record_failure();
             match e.downcast_ref::<Error>() {
                 Some(Error::Abort) => {
                     // nothing to do
@@ -106,6 +113,10 @@ impl Data {
         ctx.handle_passive_roaming_device().await?;
         ctx.get_device_for_phy_payload().await?;
         ctx.get_device_data().await?;
+        #[cfg(feature = "postgres")]
+        if super::durable::in_work() && (ctx._is_relay() || ctx._is_applayer()) {
+            anyhow::bail!(super::durable::UnsupportedFlow);
+        }
         ctx.set_region_config()?;
         ctx.check_roaming_allowed()?;
 
@@ -209,6 +220,10 @@ impl Data {
         };
 
         if roaming::is_roaming_dev_addr(mac.fhdr.devaddr) {
+            #[cfg(feature = "postgres")]
+            if super::durable::in_work() {
+                return Err(Error::Anyhow(anyhow!(super::durable::UnsupportedFlow)));
+            }
             debug!(dev_addr = %mac.fhdr.devaddr, "DevAddr does not match NetID, assuming roaming device");
             data_fns::Data::handle(self.uplink_frame_set.clone(), mac.clone()).await;
 

@@ -28,6 +28,10 @@ pub struct Integration<'a> {
     json: bool,
     qos: QoS,
     command_regex: Regex,
+    // Separate, serialized QoS-1 connection. A cancelled/failed operation drops
+    // its connection so an old ACK cannot acknowledge the next outbox item.
+    durable: tokio::sync::Mutex<Option<(AsyncClient, rumqttc::v5::EventLoop)>>,
+    durable_options: MqttOptions,
 }
 
 #[derive(Serialize)]
@@ -125,6 +129,10 @@ impl<'a> Integration<'a> {
             mqtt_opts.set_transport(Transport::tls_with_config(client_conf.into()));
         }
 
+        let mut durable_options = mqtt_opts.clone();
+        durable_options.set_client_id(format!("{}-outbox-{}", client_id, uuid::Uuid::new_v4()));
+        durable_options.set_clean_start(true);
+        durable_options.set_session_expiry_interval(Some(0));
         let (client, mut eventloop) = AsyncClient::new(mqtt_opts, conf.channel_capacity);
 
         let i = Integration {
@@ -136,6 +144,8 @@ impl<'a> Integration<'a> {
                     command: r"(?P<command>[\w]+)".to_string(),
                 },
             )?)?,
+            durable: tokio::sync::Mutex::new(None),
+            durable_options,
             qos,
             json: conf.json,
             client,
@@ -278,8 +288,39 @@ impl<'a> Integration<'a> {
 
     async fn publish_event(&self, topic: &str, b: Vec<u8>) -> Result<()> {
         info!(topic = %topic, "Publishing event");
-        self.client.publish(topic, self.qos, false, b).await?;
-        Ok(())
+        if !crate::config::get().network.durable_uplink.enabled {
+            self.client.publish(topic, self.qos, false, b).await?;
+            return Ok(());
+        }
+        publish_durable(&self.durable_options, &self.durable, topic, b).await
+    }
+}
+
+async fn publish_durable(
+    options: &MqttOptions,
+    connection: &tokio::sync::Mutex<Option<(AsyncClient, rumqttc::v5::EventLoop)>>,
+    topic: &str,
+    b: Vec<u8>,
+) -> Result<()> {
+    let mut connection = connection.lock().await;
+    let (client, mut eventloop) = connection
+        .take()
+        .unwrap_or_else(|| AsyncClient::new(options.clone(), 1));
+    client.publish(topic, QoS::AtLeastOnce, false, b).await?;
+    let mut packet_id = None;
+    loop {
+        match eventloop.poll().await? {
+            Event::Outgoing(rumqttc::Outgoing::Publish(id)) => packet_id = Some(id),
+            Event::Incoming(Incoming::PubAck(ack)) if Some(ack.pkid) == packet_id => {
+                anyhow::ensure!(
+                    ack.reason == rumqttc::v5::mqttbytes::v5::PubAckReason::Success,
+                    "MQTT outbox publication refused"
+                );
+                *connection = Some((client, eventloop));
+                return Ok(());
+            }
+            _ => (),
+        }
     }
 }
 
@@ -727,5 +768,82 @@ pub mod test {
         assert_eq!(dev.dev_eui, queue_items[0].dev_eui);
         assert_eq!(10, queue_items[0].f_port);
         assert_eq!(vec![1, 2, 3], queue_items[0].data);
+    }
+}
+
+#[cfg(test)]
+mod durable_ack_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn packet(stream: &mut tokio::net::TcpStream) -> (u8, Vec<u8>) {
+        let fixed = stream.read_u8().await.unwrap();
+        let mut length = 0usize;
+        let mut multiplier = 1;
+        loop {
+            let b = stream.read_u8().await.unwrap();
+            length += ((b & 127) as usize) * multiplier;
+            assert!(length < 65536);
+            if b & 128 == 0 {
+                break;
+            }
+            multiplier *= 128;
+            assert!(multiplier <= 128 * 128 * 128);
+        }
+        let mut bytes = vec![0; length];
+        stream.read_exact(&mut bytes).await.unwrap();
+        (fixed, bytes)
+    }
+
+    #[tokio::test]
+    async fn broker_receipt_is_required_and_failure_does_not_reuse_connection() {
+        // Inert loopback MQTT protocol peer, not a broker/datastore fault test.
+        for (reason, wrong_id) in [(0u8, false), (0x10, false), (0x87, false), (0, true)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let peer = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let (kind, _) = packet(&mut socket).await;
+                assert_eq!(kind, 0x10);
+                socket.write_all(&[0x20, 3, 0, 0, 0]).await.unwrap();
+                let (kind, publish) = packet(&mut socket).await;
+                assert_eq!(kind & 0xf6, 0x32);
+                let topic_len = u16::from_be_bytes([publish[0], publish[1]]) as usize;
+                let pos = 2 + topic_len;
+                let mut id = u16::from_be_bytes([publish[pos], publish[pos + 1]]);
+                if wrong_id {
+                    id = id.wrapping_add(1);
+                }
+                // Give the client time to enqueue/write without allowing that
+                // to count as delivery. Only then supply this synthetic receipt.
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                socket
+                    .write_all(&[0x40, 4, (id >> 8) as u8, id as u8, reason, 0])
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            });
+            let options =
+                MqttOptions::new("receipt-unit", address.ip().to_string(), address.port());
+            let connection = tokio::sync::Mutex::new(None);
+            let mut publish = Box::pin(publish_durable(
+                &options,
+                &connection,
+                "inert/receipt",
+                vec![1, 2, 3],
+            ));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(20), &mut publish)
+                    .await
+                    .is_err(),
+                "local queue must not establish delivery"
+            );
+            let result = tokio::time::timeout(Duration::from_secs(2), publish)
+                .await
+                .unwrap();
+            assert_eq!(result.is_ok(), reason == 0 && !wrong_id);
+            assert_eq!(connection.lock().await.is_some(), result.is_ok());
+            peer.await.unwrap();
+        }
     }
 }

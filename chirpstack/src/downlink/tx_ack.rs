@@ -40,12 +40,12 @@ pub struct TxAck {
 impl TxAck {
     pub async fn handle(tx_ack: gw::DownlinkTxAck) {
         let span = span!(Level::INFO, "tx_ack", downlink_id = tx_ack.downlink_id);
-        if let Err(e) = TxAck::_handle(tx_ack).instrument(span).await {
+        if let Err(e) = Box::pin(TxAck::_handle(tx_ack)).instrument(span).await {
             error!(error = %e, "Handling tx ack error");
         }
     }
 
-    async fn _handle(tx_ack: gw::DownlinkTxAck) -> Result<()> {
+    pub(crate) async fn _handle(tx_ack: gw::DownlinkTxAck) -> Result<()> {
         if tx_ack.items.is_empty() {
             return Err(anyhow!("Zero items in tx ack"));
         }

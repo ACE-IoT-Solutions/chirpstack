@@ -1,3 +1,7 @@
+> **ACE development fork:** the `ace/durable-uplink-processing` branch develops
+> opt-in PostgreSQL intake/outbox recovery from the audited upstream 4.20.2 base.
+> This is not an accepted zero-loss release. See [contract, bounds and open gates](docs/durable-uplink.md).
+
 # ChirpStack open-source LoRaWAN(R) Network Server
 
 ![CI](https://github.com/chirpstack/chirpstack/actions/workflows/main.yml/badge.svg?branch=master)

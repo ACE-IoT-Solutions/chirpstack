@@ -10,12 +10,12 @@
   ]
 
   [workspace.package]
-    version = "4.20.2"
+    version = "4.20.2-ace.durable.1"
     homepage = "https://www.chirpstack.io"
     license = "MIT"
     authors = ["Orne Brocaar <info@brocaar.com>"]
     edition = "2024"
-    repository = "https://github.com/chirpstack/chirpstack"
+    repository = "https://github.com/ACE-IoT-Solutions/chirpstack"
 
   [workspace.dependencies]
     # Encoding

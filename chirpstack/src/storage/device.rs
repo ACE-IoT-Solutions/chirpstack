@@ -291,6 +291,15 @@ pub async fn create(d: Device) -> Result<Device, Error> {
 }
 
 pub async fn get(dev_eui: &EUI64) -> Result<Device, Error> {
+    #[cfg(feature = "postgres")]
+    if crate::uplink::durable::in_work() {
+        return device::dsl::device
+            .find(&dev_eui)
+            .for_update()
+            .first(&mut get_async_db_conn().await?)
+            .await
+            .map_err(|e| Error::from_diesel(e, dev_eui.to_string()));
+    }
     let d = device::dsl::device
         .find(&dev_eui)
         .first(&mut get_async_db_conn().await?)
@@ -329,15 +338,25 @@ pub async fn get_for_phypayload_and_incr_f_cnt_up(
         + Duration::from_std(conf.network.scheduler.class_a_lock_duration)
             .map_err(anyhow::Error::new)?;
 
-    let mut devices: Vec<Device> = device::dsl::device
+    let query = device::dsl::device
         .filter(
             device::dsl::dev_addr
                 .eq(&dev_addr)
                 .or(device::dsl::secondary_dev_addr.eq(&dev_addr)),
         )
-        .filter(device::dsl::is_disabled.eq(false))
-        .load(&mut get_async_db_conn().await?)
-        .await?;
+        .filter(device::dsl::is_disabled.eq(false));
+    #[cfg(feature = "postgres")]
+    let mut devices: Vec<Device> = if crate::uplink::durable::in_work() {
+        query
+            .order(device::dsl::dev_eui)
+            .for_update()
+            .load(&mut get_async_db_conn().await?)
+            .await?
+    } else {
+        query.load(&mut get_async_db_conn().await?).await?
+    };
+    #[cfg(feature = "sqlite")]
+    let mut devices: Vec<Device> = query.load(&mut get_async_db_conn().await?).await?;
 
     if devices.is_empty() {
         return Err(Error::NotFound(dev_addr.to_string()));

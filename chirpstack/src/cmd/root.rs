@@ -14,12 +14,21 @@ pub async fn run() -> Result<()> {
         "Starting ChirpStack LoRaWAN Network Server"
     );
 
+    #[cfg(feature = "postgres")]
+    crate::uplink::durable::validate_config()?;
+    #[cfg(not(feature = "postgres"))]
+    anyhow::ensure!(
+        !crate::config::get().network.durable_uplink.enabled,
+        "Durable uplink requires PostgreSQL"
+    );
     storage::setup().await?;
     region::setup()?;
     backend::setup().await?;
     adr::setup().await?;
     integration::setup().await?;
     gateway::backend::setup().await?;
+    #[cfg(feature = "postgres")]
+    crate::uplink::durable::start();
     downlink::setup().await;
     fuota::setup().await;
     api::setup().await?;

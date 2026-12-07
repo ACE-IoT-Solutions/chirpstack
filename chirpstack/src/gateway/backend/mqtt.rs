@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::{LazyLock, RwLock};
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use async_trait::async_trait;
 use chrono::Utc;
 use handlebars::Handlebars;
@@ -55,6 +55,16 @@ static COMMAND_COUNTER: LazyLock<Family<CommandLabels, Counter>> = LazyLock::new
     );
     counter
 });
+static INTAKE_DEADLINE: LazyLock<Counter> = LazyLock::new(|| {
+    let counter = Counter::default();
+    prometheus::register(
+        "durable_gateway_intake_deadline_count",
+        "MQTT intake without confirmation before its bounded recovery deadline (not a reconciled loss count)",
+        counter.clone(),
+    );
+    counter
+});
+
 static GATEWAY_JSON: LazyLock<RwLock<HashMap<String, bool>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 
@@ -124,6 +134,11 @@ impl<'a> MqttBackend<'a> {
         mqtt_opts.set_clean_start(conf.clean_session);
         mqtt_opts.set_session_expiry_interval(Some(conf.session_expiry_interval.as_secs() as u32));
         mqtt_opts.set_keep_alive(conf.keep_alive_interval);
+        if crate::config::get().network.durable_uplink.enabled {
+            mqtt_opts.set_manual_acks(true);
+            mqtt_opts.set_receive_maximum(Some(16));
+            mqtt_opts.set_max_packet_size(Some(65536));
+        }
         if !conf.username.is_empty() || !conf.password.is_empty() {
             mqtt_opts.set_credentials(&conf.username, &conf.password);
         }
@@ -212,6 +227,7 @@ impl<'a> MqttBackend<'a> {
         tokio::spawn({
             let region_config_id = region_config_id.to_string();
             let v4_migrate = conf.v4_migrate;
+            let client = b.client.clone();
 
             async move {
                 info!("Starting MQTT event loop");
@@ -224,13 +240,60 @@ impl<'a> MqttBackend<'a> {
 
                             match v {
                                 Event::Incoming(Incoming::Publish(p)) => {
-                                    message_callback(
-                                        v4_migrate,
-                                        &region_config_id,
-                                        region_common_name,
-                                        p,
-                                    )
-                                    .await
+                                    let durable =
+                                        crate::config::get().network.durable_uplink.enabled;
+                                    let window =
+                                        crate::config::get().network.durable_uplink.recovery_window;
+                                    let remaining = p
+                                        .properties
+                                        .as_ref()
+                                        .and_then(|p| p.message_expiry_interval)
+                                        .map(|s| Duration::from_secs(u64::from(s)))
+                                        .unwrap_or(window)
+                                        .min(window);
+                                    let deadline = tokio::time::Instant::now() + remaining;
+                                    loop {
+                                        let callback = message_callback(
+                                            v4_migrate,
+                                            &region_config_id,
+                                            region_common_name,
+                                            p.clone(),
+                                        );
+                                        let result = if durable {
+                                            tokio::time::timeout_at(deadline, callback).await.ok()
+                                        } else {
+                                            Some(callback.await)
+                                        };
+                                        if matches!(result, Some(Ok(()))) {
+                                            if durable {
+                                                if let Err(e) = client.try_ack(&p) {
+                                                    error!(error=%e,"Gateway ACK queue full; intake is durable");
+                                                }
+                                            }
+                                            break;
+                                        }
+                                        if !durable {
+                                            break;
+                                        }
+                                        if result.is_none()
+                                            || tokio::time::Instant::now() >= deadline
+                                        {
+                                            INTAKE_DEADLINE.inc();
+                                            error!(region_id=%region_config_id,"MQTT intake deadline exceeded without confirmation; reconcile admitted work before declaring loss");
+                                            // Explicit pre-admission expiry disposition, not a
+                                            // successful application-processing receipt. Clear
+                                            // this transport delivery so stale packets cannot
+                                            // pin every future packet on the connection.
+                                            let _ = client.try_ack(&p);
+                                            break;
+                                        }
+                                        tokio::time::sleep_until(
+                                            (tokio::time::Instant::now()
+                                                + Duration::from_millis(100))
+                                            .min(deadline),
+                                        )
+                                        .await;
+                                    }
                                 }
                                 Event::Incoming(Incoming::ConnAck(v)) => {
                                     if v.code == ConnectReturnCode::Success {
@@ -311,7 +374,11 @@ impl GatewayBackend for MqttBackend<'_> {
             df.v4_migrate();
         }
 
-        let json = gateway_is_json(&df.gateway_id);
+        let mut json = gateway_is_json(&df.gateway_id);
+        #[cfg(feature = "postgres")]
+        if crate::config::get().network.durable_uplink.enabled {
+            json = uplink::durable::gateway_json(&df.gateway_id).await?;
+        }
         let b = match json {
             true => serde_json::to_vec(&df)?,
             false => df.encode_to_vec(),
@@ -353,10 +420,10 @@ async fn message_callback(
     region_config_id: &str,
     region_common_name: CommonName,
     p: Publish,
-) {
+) -> Result<()> {
     let topic = String::from_utf8_lossy(&p.topic);
 
-    let err = || -> Result<()> {
+    let err = async {
         let json = payload_is_json(&p.payload);
 
         info!(
@@ -368,6 +435,27 @@ async fn message_callback(
         );
 
         if topic.ends_with("/up") {
+            if crate::config::get().network.durable_uplink.enabled {
+                anyhow::ensure!(
+                    p.qos == QoS::AtLeastOnce,
+                    "Durable admission requires a QoS 1 uplink"
+                );
+                let expiry = p
+                    .properties
+                    .as_ref()
+                    .and_then(|p| p.message_expiry_interval)
+                    .context("Durable uplink requires MQTT 5 message expiry")?;
+                anyhow::ensure!(
+                    expiry > 0
+                        && u64::from(expiry)
+                            <= crate::config::get()
+                                .network
+                                .durable_uplink
+                                .recovery_window
+                                .as_secs(),
+                    "Uplink exceeds bounded recovery window"
+                );
+            }
             EVENT_COUNTER
                 .get_or_create(&EventLabels {
                     event: "up".to_string(),
@@ -387,6 +475,12 @@ async fn message_callback(
                 rx_info.ns_time = Some(Utc::now().into());
             }
 
+            #[cfg(feature = "postgres")]
+            if crate::config::get().network.durable_uplink.enabled {
+                uplink::durable::admit_wire(region_common_name, region_config_id, &event, json)
+                    .await?;
+                return Ok(());
+            }
             tokio::spawn(uplink::deduplicate_uplink(
                 region_common_name,
                 region_config_id.to_string(),
@@ -432,6 +526,11 @@ async fn message_callback(
             }
 
             set_gateway_json(&event.gateway_id, json);
+            #[cfg(feature = "postgres")]
+            if crate::config::get().network.durable_uplink.enabled {
+                uplink::durable::admit_ack(region_common_name, region_config_id, &event).await?;
+                return Ok(());
+            }
             tokio::spawn(downlink::tx_ack::TxAck::handle(event));
         } else if topic.ends_with("/mesh") {
             EVENT_COUNTER
@@ -449,8 +548,9 @@ async fn message_callback(
             return Err(anyhow!("Unknown event type"));
         }
 
-        Ok(())
-    }()
+        Ok::<(), anyhow::Error>(())
+    }
+    .await
     .err();
 
     if err.is_some() {
@@ -461,6 +561,10 @@ async fn message_callback(
             "Processing gateway event error: {}",
             err.as_ref().unwrap()
         );
+    }
+    match err {
+        Some(e) => Err(e),
+        None => Ok(()),
     }
 }
 

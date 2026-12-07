@@ -53,7 +53,9 @@ impl JoinRequest {
     pub async fn handle(ufs: UplinkFrameSet) {
         let span = span!(Level::INFO, "join_request", dev_eui = tracing::field::Empty);
 
-        if let Err(e) = JoinRequest::_handle(ufs).instrument(span).await {
+        if let Err(e) = Box::pin(JoinRequest::_handle(ufs)).instrument(span).await {
+            #[cfg(feature = "postgres")]
+            super::durable::record_failure();
             match e.downcast_ref::<Error>() {
                 Some(Error::Abort) => {
                     // nothing to do
@@ -68,10 +70,12 @@ impl JoinRequest {
     pub async fn handle_relayed(relay_ctx: RelayContext, ufs: UplinkFrameSet) {
         let span = span!(Level::INFO, "join_request_relayed");
 
-        if let Err(e) = JoinRequest::_handle_relayed(relay_ctx, ufs)
+        if let Err(e) = Box::pin(JoinRequest::_handle_relayed(relay_ctx, ufs))
             .instrument(span)
             .await
         {
+            #[cfg(feature = "postgres")]
+            super::durable::record_failure();
             match e.downcast_ref::<Error>() {
                 Some(Error::Abort) => {
                     // nothing to do
@@ -83,7 +87,7 @@ impl JoinRequest {
         }
     }
 
-    async fn _handle(ufs: UplinkFrameSet) -> Result<()> {
+    pub(super) async fn _handle(ufs: UplinkFrameSet) -> Result<()> {
         let mut ctx = JoinRequest {
             uplink_frame_set: ufs,
             relay_context: None,
@@ -123,6 +127,10 @@ impl JoinRequest {
         ctx.log_uplink_frame_set().await?;
         ctx.abort_on_otaa_is_disabled()?;
         ctx.set_random_dev_addr()?;
+        #[cfg(feature = "postgres")]
+        if super::durable::in_work() && ctx.js_client.is_some() {
+            anyhow::bail!(super::durable::UnsupportedFlow);
+        }
         if ctx.js_client.is_some() {
             // Using join-server
             ctx.get_join_accept_from_js().await?;
@@ -173,6 +181,10 @@ impl JoinRequest {
         ctx.abort_on_otaa_is_disabled()?;
         ctx.abort_on_relay_only_comm()?;
         ctx.set_random_dev_addr()?;
+        #[cfg(feature = "postgres")]
+        if super::durable::in_work() && ctx.js_client.is_some() {
+            anyhow::bail!(super::durable::UnsupportedFlow);
+        }
         if ctx.js_client.is_some() {
             // Using join-server
             ctx.get_join_accept_from_js().await?;
@@ -268,6 +280,10 @@ impl JoinRequest {
             Ok(v) => v,
             Err(e) => {
                 if let StorageError::NotFound(_) = e {
+                    #[cfg(feature = "postgres")]
+                    if super::durable::in_work() {
+                        anyhow::bail!(super::durable::UnsupportedFlow);
+                    }
                     if !roaming::is_enabled() {
                         warn!(dev_eui = %jr.dev_eui, "Unknown device");
                         return Err(anyhow::Error::new(Error::Abort));

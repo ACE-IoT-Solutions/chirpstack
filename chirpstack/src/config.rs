@@ -181,6 +181,7 @@ pub struct Network {
     pub adr_plugins: Vec<String>,
     pub max_mac_command_error_count: u32,
     pub scheduler: Scheduler,
+    pub durable_uplink: DurableUplink,
 }
 
 impl Default for Network {
@@ -197,6 +198,30 @@ impl Default for Network {
             adr_plugins: vec![],
             max_mac_command_error_count: 1,
             scheduler: Default::default(),
+            durable_uplink: Default::default(),
+        }
+    }
+}
+
+/// Experimental, PostgreSQL-only recoverable processing. Disabled for stock compatibility.
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(default)]
+pub struct DurableUplink {
+    pub enabled: bool,
+    pub max_pending_rows: usize,
+    pub max_reserved_bytes: u64,
+    pub processing_workers: usize,
+    #[serde(with = "humantime_serde")]
+    pub recovery_window: Duration,
+}
+impl Default for DurableUplink {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_pending_rows: 128,
+            max_reserved_bytes: 512 * 1024 * 1024,
+            processing_workers: 2,
+            recovery_window: Duration::from_secs(5),
         }
     }
 }
